@@ -492,36 +492,51 @@ class FileHandler(http.server.BaseHTTPRequestHandler):
             self.send_header('Content-Range', f'bytes {start}-{end}/{size}')
         self.end_headers()
         sent = 0
+        raw = None
         try:
-            self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 2 * 1024 * 1024)
-            self.connection.settimeout(60)
-        except Exception as e:
-            logger.warning(f"[WEB] Не удалось настроить сокет: {e}")
-        try:
+            try:
+                self.connection.settimeout(None)  # блокирующий режим: запись ждёт освобождения буфера ОС
+            except Exception:
+                pass
+            raw = getattr(self.wfile, '_sock', None) or getattr(self.wfile, 'raw', None)
+            if raw is None:
+                raw = self.connection  # крайний случай: пишем прямо в сокет
             with open(path, 'rb') as f:
                 f.seek(start)
                 remaining = length
                 next_log = 25 * 1024 * 1024  # лог каждые ~25 МБ вместо каждого чанка
                 while remaining > 0:
                     if sent >= next_log:
-                        logger.debug(f"[WEB] {name}: отдано {human_size(sent)}, осталось {human_size(remaining)}")
+                        logger.info(f"[WEB] {name}: отдано {human_size(sent)} из {human_size(length)}")
                         next_log = sent + 25 * 1024 * 1024
                     chunk = f.read(min(CHUNK, remaining))
                     if not chunk:
-                        logger.warning(f"[WEB] {name}: f.read() вернул пустоту на {human_size(sent)}")
+                        logger.warning(f"[WEB] {name}: файл внезапно закончился на {human_size(sent)} из {human_size(length)}")
                         break
-                    self.wfile.write(chunk)
+                    off = 0
+                    while off < len(chunk):
+                        n = raw.send(chunk[off:])  # send() блокируется до реальной отправки в сеть
+                        if n <= 0:
+                            raise ConnectionResetError("send() вернул 0 — клиент закрыл соединение")
+                        off += n
                     remaining -= len(chunk)
                     sent += len(chunk)
+            try:
                 self.wfile.flush()
-            pct = (sent * 100 // length) if length else 100
-            logger.info(f"[WEB] Отдан {name}: {human_size(sent)} из {human_size(length)} ({pct}%)")
+            except Exception:
+                pass
+            if sent == length:
+                logger.info(f"[WEB] Отдан полностью {name}: {human_size(sent)} из {human_size(length)} (100%)")
+            else:
+                pct = (sent * 100 // length) if length else 0
+                logger.warning(f"[WEB] ПЕРЕДАЧА НЕ ЗАВЕРШЕНА {name}: отдано {human_size(sent)} из {human_size(length)} ({pct}%)")
         except socket.timeout:
-            logger.error(f"[WEB] {name}: таймаут записи на {human_size(sent)} из {human_size(length)}")
+            logger.error(f"[WEB] {name}: таймаут записи на {human_size(sent)} из {human_size(length)} — файл НЕ передан целиком")
         except (BrokenPipeError, ConnectionResetError):
-            logger.warning(f"[WEB] {name}: соединение прервано на {human_size(sent)} из {human_size(length)}")
+            pct = (sent * 100 // length) if length else 0
+            logger.warning(f"[WEB] Обрыв соединения клиента при передаче {name}: отдано {human_size(sent)} из {human_size(length)} ({pct}%) — файл НЕ передан целиком")
         except OSError as e:
-            logger.error(f"[WEB] {name}: ошибка ввода-вывода: {e}")
+            logger.error(f"[WEB] {name}: ошибка ввода-вывода на {human_size(sent)} из {human_size(length)}: {e} — файл НЕ передан целиком")
 
     def do_POST(self):
         if self.path != "/upload":
