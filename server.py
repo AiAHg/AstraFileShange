@@ -878,25 +878,62 @@ def _web_guard():
         logger.exception("WEB упал")
 
 # ================= ЗАПУСК =================
+def _xhost_allow_root():
+    """Пытаемся разрешить root доступ к X-серверу пользователя (для GUI под sudo)."""
+    for cmd in (["xhost", "+SI:localuser:root"], ["xhost", "+local:root"]):
+        try:
+            subprocess.run(cmd, capture_output=True, timeout=5)
+        except Exception:
+            pass
+
 def _gui_available():
     if not HAS_TK:
+        logger.info("[GUI] tkinter не установлен — сервер работает в консоли. "
+                    "(Установка GUI: sudo dnf install python3-tk)")
         return False
     if IS_WINDOWS:
         return True
-    # Linux/Wayland/X11: нужен DISPLAY или WAYLAND_DISPLAY
-    if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+    # Niri — Wayland-композитор: tkinter (X11) под Wayland через XWayland с root-сессией
+    # стабильно не работает. Если запущены от root и есть только Wayland — сразу консоль.
+    am_root = (os.geteuid() == 0)
+    has_x11 = bool(os.environ.get("DISPLAY"))
+    has_wl = bool(os.environ.get("WAYLAND_DISPLAY"))
+    if am_root and not has_x11 and has_wl:
+        logger.info("[GUI] Запуск от root в Wayland-сессии (Niri) — использую консольный режим.")
         return False
-    # Под sudo X-авторизация обычно недоступна (root не в xauth) — проверяем реально
+    if not (has_x11 or has_wl):
+        return False
+    if am_root and has_x11:
+        _xhost_allow_root()
+    # Реальная проверка подключения к дисплею (без вывода ошибок в stderr)
+    import contextlib, io
     try:
-        r = tk.Tk()
-        r.destroy()
+        with contextlib.redirect_stderr(io.StringIO()):
+            r = tk.Tk()
+            r.destroy()
         return True
     except Exception:
-        logger.warning("GUI недоступен (нет авторизации к дисплею) — переключаюсь на консольный режим.")
+        logger.info("[GUI] Дисплей недоступен — переключаюсь на консольный режим "
+                    "(все функции работают: DHCP + веб http://<IP>:8080).")
         return False
 
 if __name__ == "__main__":
-    if "--no-gui" in sys.argv or not _gui_available():
+    # Позиционный аргумент = сетевой интерфейс (например: python3 server.py eno1)
+    _flags = {"--gui", "--no-gui", "-c", "--console"}
+    for _a in sys.argv[1:]:
+        if _a.lower() not in _flags and not _a.startswith("-"):
+            INTERFACE = _a
+            os.environ["IFACE"] = _a
+            logger.info(f"[NET] Интерфейс: {INTERFACE}")
+    args = [a.lower() for a in sys.argv[1:]]
+    force_gui = "--gui" in args
+    no_gui = "--no-gui" in args or "-c" in args or "--console" in args
+    if no_gui:
         run_headless()
-    else:
+    elif force_gui and not _gui_available():
+        print("GUI недоступен (нет дисплея/авторизации). Уберите --gui — сервер запустится в консоли.")
+        run_headless()
+    elif _gui_available():
         App()
+    else:
+        run_headless()
