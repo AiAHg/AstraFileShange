@@ -1,0 +1,9 @@
+build/
+dist/
+__pycache__/
+*.pyc
+files/
+'!(window.__known'
+'el.remove()'
+'toast(*'
+'{'
