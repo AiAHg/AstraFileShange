@@ -501,9 +501,11 @@ class FileHandler(http.server.BaseHTTPRequestHandler):
             with open(path, 'rb') as f:
                 f.seek(start)
                 remaining = length
+                next_log = 25 * 1024 * 1024  # лог каждые ~25 МБ вместо каждого чанка
                 while remaining > 0:
-                    if sent % (64 * 1024 * 1024) < CHUNK:
-                        logger.info(f"[WEB] {name}: читаю {min(CHUNK, remaining)} байт, осталось {human_size(remaining)}")
+                    if sent >= next_log:
+                        logger.debug(f"[WEB] {name}: отдано {human_size(sent)}, осталось {human_size(remaining)}")
+                        next_log = sent + 25 * 1024 * 1024
                     chunk = f.read(min(CHUNK, remaining))
                     if not chunk:
                         logger.warning(f"[WEB] {name}: f.read() вернул пустоту на {human_size(sent)}")
@@ -512,7 +514,8 @@ class FileHandler(http.server.BaseHTTPRequestHandler):
                     remaining -= len(chunk)
                     sent += len(chunk)
                 self.wfile.flush()
-            logger.info(f"[WEB] Отдан {name}: {human_size(sent)} из {human_size(length)}")
+            pct = (sent * 100 // length) if length else 100
+            logger.info(f"[WEB] Отдан {name}: {human_size(sent)} из {human_size(length)} ({pct}%)")
         except socket.timeout:
             logger.error(f"[WEB] {name}: таймаут записи на {human_size(sent)} из {human_size(length)}")
         except (BrokenPipeError, ConnectionResetError):
