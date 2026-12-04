@@ -630,6 +630,8 @@ def start_web():
 # ================= GUI + TRAY =================
 class App:
     def __init__(self):
+        if not IS_WINDOWS:
+            request_admin()
         self.root = tk.Tk()
         self.root.title("DHCP + Файловый сервер")
         self.root.geometry("740x600")
@@ -852,7 +854,8 @@ def request_admin():
 
 # ================= КОНСОЛЬНЫЙ РЕЖИМ =================
 def run_headless():
-    request_admin()
+    if not IS_WINDOWS:
+        request_admin()
     logger.info(f"[START] Консольный режим. Файловая папка: {FILES_DIR}")
     threading.Thread(target=_dhcp_guard, daemon=True).start()
     threading.Thread(target=_web_guard, daemon=True).start()
@@ -881,11 +884,19 @@ def _gui_available():
     if IS_WINDOWS:
         return True
     # Linux/Wayland/X11: нужен DISPLAY или WAYLAND_DISPLAY
-    return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+    if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        return False
+    # Под sudo X-авторизация обычно недоступна (root не в xauth) — проверяем реально
+    try:
+        r = tk.Tk()
+        r.destroy()
+        return True
+    except Exception:
+        logger.warning("GUI недоступен (нет авторизации к дисплею) — переключаюсь на консольный режим.")
+        return False
 
 if __name__ == "__main__":
     if "--no-gui" in sys.argv or not _gui_available():
         run_headless()
     else:
-        request_admin()
         App()
