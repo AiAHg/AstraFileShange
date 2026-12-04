@@ -104,3 +104,68 @@ DHCP + Файловый сервер — инструкция по устран�
 ----------------------------------------------------------------
 
 Причина A: недостаточно места
+================================================================
+5. ЗАПУСК НА LINUX (CachyOS / Niri, интерфейс eno1)
+================================================================
+
+Код программы к запуску на Linux адаптирован: алгоритмика DHCP/WEB
+не менялась. Изменения коснулись только запуска и проверок:
+
+- tkinter (GUI), pystray (трей) и PIL теперь ОПЦИОНАЛЬНЫ. На Linux
+  без графического сессии программа автоматически работает в
+  консольном режиме (логи печатаются в терминал). Можно принудительно:
+      python3 server.py --no-gui
+- Определение IP сервера: на Linux используется `ip -o -4 addr`
+  (приоритет — интерфейс из переменной IFACE, по умолчанию eno1;
+  при его отсутствии — любой не-lo адрес). Windows-ветка (ipconfig)
+  сохранена без изменений.
+- Проверка порта 67/UDP: windows-таблица iphlpapi заменена на
+  простую проверку занятости сокета (только для индикатора статуса;
+  сам DHCP не тронут).
+- Запрос прав: на Windows как раньше (UAC runas); на Linux — запуск
+  от root через sudo (порт 67 < 1024). Без root поднимется только
+  WEB, в логах будет подсказка.
+
+Быстрый старт:
+    chmod +x run.sh
+    ./run.sh                 # сам выполнит sudo и запустит сервер
+  или вручную:
+    sudo python3 server.py
+
+Веб-интерфейс: http://<IP_на_eno1>:8080/
+Папка файлов:  ./files (рядом с server.py)
+
+Запуск как службы (опционально):
+    скопируйте проект, например, в /opt/fileserver,
+    отредактируйте путь в fileserver.service, затем:
+    sudo cp fileserver.service /etc/systemd/system/
+    sudo systemctl daemon-reload
+    sudo systemctl enable --now fileserver
+    journalctl -u fileserver -f
+
+Брандмауэр на Linux (если включен firewalld):
+    sudo firewall-cmd --permanent --add-port=67/udp \
+                      --add-port=8080/tcp
+    sudo firewall-cmd --reload
+  Для ufw:
+    sudo ufw allow 67/udp && sudo ufw allow 8080/tcp
+
+Если порт 67 уже занят (типично для Linux):
+    sudo ss -lunp 'sport = :67'
+    Частые «виновники»: dnsmasq, isc-dhcp-server, systemd-networkd.
+    Остановите их, например:
+    sudo systemctl stop dnsmasq && sudo systemctl disable dnsmasq
+
+Переменные окружения (без правки кода):
+    IFACE=eno1          сетевой интерфейс (для показа IP)
+    WEB_PORT=8080       порт веб-интерфейса
+    DHCP_PORT=67        порт DHCP
+    DHCP_NETWORK=...    подсеть (по умолчанию 10.154.147.0/24)
+    DHCP_GATEWAY=...    шлюз (по умолчанию 10.154.147.1)
+
+Замечание про Wayland/Niri: tkinter-окно может работать нестабильно
+через XWayland. Если GUI не нужен или открывается криво — используйте
+консольный режим (--no-gui), функциональность идентична.
+
+Требования Python: только стандартная библиотека (socket, http.server,
+tkinter/pystray/PIL — опционально для GUI).

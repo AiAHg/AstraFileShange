@@ -10,21 +10,42 @@ import shutil
 import urllib.parse
 import sys
 import ctypes
+import platform
 import json
 import subprocess
 import time
-import tkinter as tk
-from tkinter import scrolledtext
 from ipaddress import IPv4Address, IPv4Network
-import pystray
-from PIL import Image, ImageDraw
+
+IS_WINDOWS = (platform.system() == "Windows")
+
+# tkinter / pystray / PIL — опциональны: без GUI сервер работает в консоли
+try:
+    import tkinter as tk
+    from tkinter import scrolledtext
+    HAS_TK = True
+except Exception:
+    tk = None
+    scrolledtext = None
+    HAS_TK = False
+
+try:
+    import pystray
+    from PIL import Image, ImageDraw
+    HAS_TRAY = True
+except Exception:
+    pystray = None
+    Image = ImageDraw = None
+    HAS_TRAY = False
 
 # ================= НАСТРОЙКИ =================
-NETWORK = IPv4Network('10.154.147.0/24')
-GATEWAY = IPv4Address('10.154.147.1')
+NETWORK = IPv4Network(os.environ.get('DHCP_NETWORK', '10.154.147.0/24'))
+GATEWAY = IPv4Address(os.environ.get('DHCP_GATEWAY', '10.154.147.1'))
 DNS_SERVERS = [IPv4Address('8.8.8.8'), IPv4Address('1.1.1.1')]
-WEB_PORT = 8080
+WEB_PORT = int(os.environ.get('WEB_PORT', '8080'))
+DHCP_PORT = int(os.environ.get('DHCP_PORT', '67'))
 LEASE_TIME = 3600
+# Сетевой интерфейс сервера (Linux). Можно переопределить через env IFACE
+INTERFACE = os.environ.get('IFACE', 'eno1')
 
 if getattr(sys, 'frozen', False):
     BASE_DIR = os.path.dirname(sys.executable)
@@ -100,8 +121,11 @@ def dhcp_worker(data, addr, sock):
                 ip = leases[mac]
             else:
                 ip = None
-                for n in range(100, 201):
-                    cand = f"10.154.147.{n}"
+                hosts = list(NETWORK.hosts())
+                lo = max(99, min(len(hosts) - 1, 99))
+                hi = min(len(hosts), max(lo + 1, min(200, len(hosts))))
+                for n in range(lo, hi):
+                    cand = str(hosts[n])
                     if cand not in used_ips:
                         ip = cand
                         break
@@ -134,31 +158,83 @@ def start_dhcp():
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-    sock.bind(("0.0.0.0", 67))
-    logger.info("[DHCP] Слушаю на 0.0.0.0:67")
+    try:
+        sock.bind(("0.0.0.0", DHCP_PORT))
+    except PermissionError:
+        if not IS_WINDOWS:
+            raise RuntimeError(
+                f"Нет прав на порт {DHCP_PORT}/UDP. Запустите через sudo "
+                f"(или: sudo setcap cap_net_bind_service=ep $(which python3)). "
+                "Также убедитесь, что systemd-networkd/dnsmasq не занимает порт."
+            )
+        raise
+    except OSError as e:
+        raise RuntimeError(
+            f"Не удалось занять порт {DHCP_PORT}/UDP: {e}. "
+            "Проверьте, не запущен ли другой DHCP-сервер (dnsmasq, isc-dhcp-server, systemd-networkd)."
+        )
+    logger.info(f"[DHCP] Слушаю на 0.0.0.0:{DHCP_PORT}")
     while True:
         data, addr = sock.recvfrom(4096)
         threading.Thread(target=dhcp_worker, args=(data, addr, sock), daemon=True).start()
 
 # ================= ИНФО О СЕТИ =================
 def get_local_ip():
+    # Кроссплатформенный способ: собираем IPv4 со всех интерфейсов
+    addrs = []
     try:
-        out = subprocess.check_output(
-            "ipconfig", shell=True, text=True, encoding='cp866', errors='ignore'
-        )
-        for line in out.splitlines():
-            s = line.strip()
-            if ("IPv4" in s) or ("IP-адрес" in s):
-                parts = s.split(":")
-                if len(parts) >= 2:
-                    ip = parts[-1].strip()
-                    try:
-                        if IPv4Address(ip) in NETWORK:
-                            return ip
-                    except Exception:
-                        pass
+        if IS_WINDOWS:
+            out = subprocess.check_output(
+                "ipconfig", shell=True, text=True, encoding='cp866', errors='ignore'
+            )
+            for line in out.splitlines():
+                s = line.strip()
+                if ("IPv4" in s) or ("IP-адрес" in s):
+                    parts = s.split(":")
+                    if len(parts) >= 2:
+                        addrs.append(parts[-1].strip())
+        else:
+            # Linux: сначала пробуем `ip -o -4 addr`, затем ifconfig
+            used = None
+            try:
+                out = subprocess.check_output(
+                    ["ip", "-o", "-4", "addr", "show"], text=True, errors='ignore'
+                )
+                for line in out.splitlines():
+                    p = line.split()
+                    # формат: IFACE idx ADDR/MASK brd ...
+                    if len(p) >= 4 and '/' in p[3]:
+                        iface, cidr = p[1], p[3]
+                        ip = cidr.split('/')[0]
+                        if iface == 'lo':
+                            continue
+                        addrs.append(ip)
+                        if INTERFACE and iface == INTERFACE:
+                            used = ip
+            except (FileNotFoundError, subprocess.CalledProcessError):
+                out = subprocess.check_output(
+                    "ifconfig -a 2>/dev/null || ipconfig -a", shell=True,
+                    text=True, errors='ignore'
+                )
+                for line in out.splitlines():
+                    m = re.search(r'inet\s+addr?:(?::)?\s*([\d.]+)', line) or \
+                        re.search(r'\binet\s+([\d.]+)', line)
+                    if m:
+                        addrs.append(m.group(1))
+            if used:
+                return used
     except Exception:
         pass
+    # Приоритет — адрес из нашей подсети
+    for ip in addrs:
+        try:
+            if IPv4Address(ip) in NETWORK:
+                return ip
+        except Exception:
+            pass
+    for ip in addrs:
+        if not ip.startswith('127.'):
+            return ip
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         s.connect(("8.8.8.8", 80))
@@ -179,6 +255,17 @@ def port_tcp_open(port):
         return False
 
 def port_udp_listening(port):
+    if not IS_WINDOWS:
+        # На Linux: проверяем, не занят ли порт (если занят нашим DHCP — значит работает)
+        try:
+            t = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            t.bind(("127.0.0.1", port))
+            t.close()
+            return False  # порт свободен => DHCP не слушает
+        except OSError:
+            return True   # порт занят => скорее всего наш DHCP
+        except Exception:
+            return None
     try:
         from ctypes import wintypes
         class MIB_UDPROW_OWNER_PID(ctypes.Structure):
@@ -584,13 +671,14 @@ class App:
 
         footer = tk.Label(
             self.root,
-            text="Если порты 67/UDP или 8080/TCP закрыты — откройте их вручную по инструкции в readme.txt",
+            text="Windows: откройте порты 67/UDP и 8080/TCP в брандмауэре. Linux: разрешите их в firewalld/ufw (см. readme.txt)",
             fg="#a00", anchor='w', font=('Segoe UI', 9, 'italic')
         )
         footer.pack(fill='x', padx=10, pady=(0, 8))
 
         self.tray_icon = None
-        self.setup_tray()
+        if HAS_TRAY:
+            self.setup_tray()
 
         threading.Thread(target=self._run_dhcp, daemon=True).start()
         threading.Thread(target=self._run_web, daemon=True).start()
@@ -729,23 +817,75 @@ class App:
         if self.tray_icon: self.tray_icon.stop()
         self.root.destroy()
 
-# ================= ПРАВА АДМИНИСТРАТОРА =================
+# ================= ПРАВА =================
 def is_admin():
+    if IS_WINDOWS:
+        try:
+            return bool(ctypes.windll.shell32.IsUserAnAdmin())
+        except Exception:
+            return False
     try:
-        return ctypes.windll.shell32.IsUserAnAdmin()
+        return os.geteuid() == 0
     except Exception:
-        return False
+        return True
 
 def request_admin():
-    if not is_admin():
-        ctypes.windll.shell32.ShellExecuteW(
-            None, "runas", sys.executable,
-            " ".join([f'"{os.path.abspath(sys.argv[0])}"'] + [f'"{a}"' for a in sys.argv[1:]]),
-            None, 1
+    """Windows: перезапуск с UAC. Linux: подсказка про sudo (без авто-перезапуска)."""
+    if is_admin():
+        return
+    if IS_WINDOWS:
+        try:
+            ctypes.windll.shell32.ShellExecuteW(
+                None, "runas", sys.executable,
+                " ".join([f'"{os.path.abspath(sys.argv[0])}"'] + [f'"{a}"' for a in sys.argv[1:]]),
+                None, 1
+            )
+            sys.exit(0)
+        except Exception:
+            logger.warning("Нет прав администратора — DHCP на порту 67 может не работать.")
+    else:
+        logger.warning(
+            f"Запуск без root: порт {DHCP_PORT}/UDP может быть недоступен. "
+            "Рекомендуется: sudo python3 server.py "
+            "(или выдайте право: sudo setcap cap_net_bind_service+ep $(readlink -f $(which python3)))"
         )
-        sys.exit(0)
+
+# ================= КОНСОЛЬНЫЙ РЕЖИМ =================
+def run_headless():
+    request_admin()
+    logger.info(f"[START] Консольный режим. Файловая папка: {FILES_DIR}")
+    threading.Thread(target=_dhcp_guard, daemon=True).start()
+    threading.Thread(target=_web_guard, daemon=True).start()
+    try:
+        while True:
+            time.sleep(3600)
+    except KeyboardInterrupt:
+        logger.info("[STOP] Остановка по Ctrl+C")
+
+def _dhcp_guard():
+    try:
+        start_dhcp()
+    except Exception:
+        logger.exception("DHCP упал (веб-часть продолжает работать)")
+
+def _web_guard():
+    try:
+        start_web()
+    except Exception:
+        logger.exception("WEB упал")
 
 # ================= ЗАПУСК =================
+def _gui_available():
+    if not HAS_TK:
+        return False
+    if IS_WINDOWS:
+        return True
+    # Linux/Wayland/X11: нужен DISPLAY или WAYLAND_DISPLAY
+    return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+
 if __name__ == "__main__":
-    request_admin()
-    App()
+    if "--no-gui" in sys.argv or not _gui_available():
+        run_headless()
+    else:
+        request_admin()
+        App()
